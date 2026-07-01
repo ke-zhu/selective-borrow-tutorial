@@ -1,0 +1,567 @@
+---
+title: "Supplementary Materials for 'Robust Estimation and Inference with Selective Borrowing in Hybrid Controlled Trials: A Tutorial with SelectiveIntegrative and intFRT'"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    keep_tex: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+	echo = TRUE,
+	message = FALSE,
+	warning = FALSE,
+	cache = TRUE
+)
+```
+
+## 1 Import Data
+
+```{r}
+# # Run once if the packages are not installed:
+# install.packages("pak")
+# pak::pak("IntegrativeStats/intFRT")
+# pak::pak("IntegrativeStats/SelectiveIntegrative")
+
+# basic pkgs
+library(tidyverse) 
+library(tictoc) # time recording
+library(scales) # colors
+library(gtsummary) # table1
+# for matching
+library(MatchIt)
+library(cobalt)
+library(cowplot)
+# for intFRT
+library(intFRT)
+# for SelectiveIntegrative
+library(SelectiveIntegrative)
+set.seed(1234)
+```
+
+```{r}
+data("lungcancer", package = "intFRT") 
+data("lungcancer_truth", package = "intFRT")
+res_time <- 3
+lungcancer2 <- lungcancer %>%
+  left_join(lungcancer_truth, by = "patid") %>% 
+  mutate(
+    survtime_uncen = ifelse(treat == 1, T1, T0),
+    y = case_when(
+      survtime_uncen > res_time ~ 1L, 
+      survtime_uncen <= res_time ~ 0L
+    ) 
+  )
+```
+
+Because this is a synthetic dataset, the package also includes the potential outcomes (`lungcancer_truth`) used to generate the observed outcomes. In practice, analysts would start from the observed RCT and EC datasets (`data_rct0`} and `data_ec0`).
+
+```{r}
+dat_rct0 <- lungcancer2 %>%
+  filter(cohort == "C9633") %>% 
+  select(treat, sex, age, race, hist, tsize, y) %>%
+  mutate(sample = 1)
+dat_ec0 <- lungcancer2 %>%
+  filter(cohort == "EHR", treat == 0) %>% 
+  select(treat, sex, age, race, hist, tsize, y) %>%
+  mutate(sample = 0)
+```
+
+
+```{r}
+# Sample a few rows for quick inspection
+dat_rct0 %>% slice_sample(n = 5)
+dat_ec0 %>% slice_sample(n = 5)
+
+# Variable definitions:
+# treat = 1: adjuvant chemotherapy after surgery
+# treat = 0: observation after surgery
+# Y = 1: success at 3 years
+# Y = 0: failure at 3 years
+```
+
+
+## 2 Eligibility Alignment and Matching
+
+```{r fig.width=10, fig.height=6}
+# 1. Restrict ECs to the RCT support
+dat_restrict <- bind_rows(
+  dat_rct0,
+  dat_ec0 %>%
+    filter(
+      between(age, min(dat_rct0$age), max(dat_rct0$age)),
+      between(tsize, min(dat_rct0$tsize), max(dat_rct0$tsize))
+    )
+)
+
+# 2. Perform matching
+m.out <- matchit(
+  sample ~ sex + age + race + hist + tsize,
+  data = dat_restrict,
+  method = "nearest",
+  distance = "glm",
+  replace = FALSE,
+  exact = "hist"
+)
+
+# 3. Extract matched data
+dat <- match.data(m.out) %>% select(-weights, -subclass, -distance)
+
+# 4. Plot balance for all covariates + sampling score
+vars <- c("sex", "age", "race", "hist", "tsize", "distance")
+
+p_all <- map(vars, \(v) {
+  bal.plot(
+    m.out, var.name = v, which = "both",
+    sample.names = c("Unmatched", "Matched")
+  ) +
+    theme(legend.position = "none") +
+    ggtitle(NULL) +
+    xlab(ifelse(v == "distance", "Sampling Score", v))
+})
+
+# Shared legend
+legend <- bal.plot(
+  m.out, var.name = "age", which = "both",
+  sample.names = c("Unmatched", "Matched")
+) +
+  scale_fill_discrete(
+    name = "Sample",
+    labels = c("NCDB (S = 0)", "CALGB 9633 (S = 1)")
+  ) +
+  theme_void() +
+  theme(legend.position = "bottom")
+
+legend <- get_plot_component(legend, "guide-box")
+
+# Combine plots
+plot_grid(
+  do.call(plot_grid, p_all),
+  legend,
+  ncol = 1,
+  rel_heights = c(1, 0.1)
+)
+```
+
+
+## 3 Estimation and Asymptotic Inference
+
+```{r}
+dat_table1 <- dat %>%
+  mutate(
+    group = case_when(
+      sample == 1 & treat == 1 ~ "RCT treated",
+      sample == 1 & treat == 0 ~ "RCT controls",
+      sample == 0 & treat == 0 ~ "Matched ECs"
+    ),
+    group = factor(
+      group,
+      levels = c(
+        "RCT treated",
+        "RCT controls",
+        "Matched ECs"
+      )
+    ),
+    sex = factor(sex),
+    race = factor(race),
+    hist = factor(hist)
+  ) %>%
+  select(group, sex, age, race, hist, tsize, y)
+
+tbl_table1 <- dat_table1 %>%
+  tbl_summary(
+    by = group,
+    statistic = list(
+      all_continuous() ~ "{mean} ({sd})",
+      all_categorical() ~ "{n} ({p}%)"
+    ),
+    digits = all_continuous() ~ 2,
+    label = list(
+      sex ~ "Sex",
+      age ~ "Age",
+      race ~ "Race",
+      hist ~ "Histology",
+      tsize ~ "Tumor size",
+      y ~ "3-year success"
+    )
+  ) %>%
+  add_overall(last = TRUE) %>%
+  modify_caption(
+    "Patient characteristics in the synthetic dataset mimicking CALGB 9633 and NCDB after eligibility alignment and matching."
+  )
+
+# for latex output
+tbl_table1 %>%
+  as_kable_extra(
+    format = "latex",
+    booktabs = TRUE,
+    longtable = FALSE
+  )
+```
+
+```{r}
+# data separation
+dat_rct <- dat %>% filter(sample == 1)
+dat_ec <- dat %>% filter(sample == 0)
+# set data object with model specification
+dat_obj <- intFRT::dataInput(
+  dat_rct, dat_ec,
+  models = list(
+    outcome = y ~ (sex + age + race + hist + tsize) * treat, # outcome model
+    ps = treat ~ 1, # treatment propensity score
+    ss = ~ sex + age + race + hist + tsize, # sampling propensity score
+    cf = ~ sex + age + race + hist + tsize # conformal score model
+  )
+)
+```
+
+### No Borrowing
+
+```{r}
+result_nb <- ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "NbCovAdj"
+)
+result_nb
+```
+
+### Full Borrowing: OM, IPW, sIPW, CW, ACW, AIPW
+
+```{r}
+tic()
+ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "OM",
+  n.boot = 1000,
+  n.cores = 10L
+)
+toc()
+
+tic()
+ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "IPW",
+  n.boot = 1000,
+  n.cores = 10L
+)
+toc()
+
+tic()
+ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "sIPW",
+  n.boot = 1000,
+  n.cores = 10L
+)
+toc()
+
+tic()
+ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "CW",
+  n.boot = 1000,
+  n.cores = 10L
+)
+toc()
+
+ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "ACW"
+)
+
+# use Full Borrow AIPW as a representative approach
+result_fb <- ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "AIPW"
+)
+result_fb
+```
+
+### Conformal Selective Borrowing
+
+Targeted Tuning of $\gamma$
+
+```{r}
+# No Borrow benchmark
+tauhat_nb <- result_nb$NbCovAdj$tau.hat["RD"] %>% unname()
+
+# empirical MSE for various gamma
+gamma_seq <- seq(0, 1, by = 0.1)
+gamma_seq[11] <- 1 + 1e-8
+result_csb_seq <- list()
+MSE_seq <- seq_along(gamma_seq)
+for (i in 1:length(gamma_seq)) {
+  gamma <- gamma_seq[[i]]
+  result_csb_seq[[i]] <- ec_borrow(
+    dat_obj[[1L]], dat_obj[[2L]],
+    outcome.type = "bin", method = "CfAIPW",
+    gamma.select = gamma,
+    seed = 1234,
+    cf.regressor = Regressor("NN", list(k = 1)),
+    cf.control = list(score = "NN", label.conditional = TRUE)
+  )
+  tauhat_gamma <- result_csb_seq[[i]]$CfAIPW$tau.hat["RD"] %>% unname()
+  sd_gamma <- result_csb_seq[[i]]$CfAIPW$sd.hat["RD"] %>% unname()
+  bias2 <- (tauhat_gamma - tauhat_nb)^2
+  MSE_seq[i] <- bias2 + sd_gamma^2
+}
+```
+
+MSE plot 
+
+```{r fig.width=10, fig.height=6}
+plot(gamma_seq, MSE_seq, type = "b")
+# gamma with minimal MSE
+gamma_hat <- gamma_seq[which.min(MSE_seq)]
+gamma_hat
+```
+
+Conformal Selective Borrowing with $\hat\gamma$
+
+```{r}
+result_csb <- ec_borrow(
+    dat_obj[[1L]], dat_obj[[2L]],
+    outcome.type = "bin", method = "CfAIPW",
+    gamma.select = gamma_hat,
+    seed = 1234,
+    cf.regressor = Regressor("NN", list(k = 1)),
+    cf.control = list(score = "NN", label.conditional = TRUE)
+  )
+```
+
+
+Comparison of NB, FB, CSB with asymptotic inference 
+
+```{r}
+# Risk Difference (RD), i.e., Average Treatment Effect (ATE)
+result_rd <- bind_rows(
+  print(result_nb),
+  print(result_fb),
+  print(result_csb)
+) %>% 
+  filter(tau == "RD") %>% 
+  select(-tau) %>% 
+  mutate(method = c("NB-AIPW", "FB-AIPW", "CSB-AIPW"), .before = everything())
+
+result_rd
+```
+
+Selected ECs
+
+```{r fig.width=9, fig.height=6}
+plot(result_csb, data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]])
+```
+
+Sensitivity analysis for $\gamma$
+
+
+```{r fig.width=9, fig.height=6}
+plot_df <- map2_dfr(result_csb_seq, gamma_seq, function(res, gamma) {
+  tibble(
+    gamma = gamma,
+    tau.hat = res$CfAIPW$tau.hat["RD"],
+    sd.hat = res$CfAIPW$sd.hat["RD"],
+    ci.lower = res$CfAIPW$ci[1, 1],
+    ci.upper = res$CfAIPW$ci[1, 2],
+    n.sel = res$CfAIPW$n.sel,
+    MSE = (tau.hat - tauhat_nb)^2 + sd.hat^2,
+    type = case_when(
+      abs(gamma - 1) < 1e-8 ~ "NB",
+      abs(gamma - 0) < 1e-8 ~ "FB",
+      abs(gamma - gamma_hat) < 1e-8 ~ "CSB",
+      TRUE ~ "Other"
+    )
+  )
+})
+
+cols <- c(
+  FB = hue_pal()(18)[1],
+  CSB = hue_pal()(18)[12],
+  NB = hue_pal()(18)[7],
+  Other = "grey75"
+)
+
+y_top <- max(plot_df$ci.upper)
+y_bot <- min(plot_df$ci.lower)
+
+p_rd <- ggplot(plot_df, aes(gamma, tau.hat)) +
+  geom_errorbar(aes(ymin = ci.lower, ymax = ci.upper, color = type),
+                width = 0.01, linewidth = 0.6) +
+  geom_point(aes(color = type), size = 2) +
+  geom_label(
+    data = filter(plot_df, type != "Other"),
+    aes(y = y_bot-0.01, label = type, color = type),
+    fontface = "bold", size = 4, show.legend = FALSE
+  ) +
+  geom_hline(
+    yintercept = plot_df$tau.hat[plot_df$type == "NB"],
+    color = cols["NB"], linetype = "dashed", linewidth = 0.6
+  ) +
+  scale_color_manual(values = cols) +
+  coord_cartesian(ylim = c(y_bot - 0.02, y_top)) +
+  labs(x = NULL, y = "Average Treatment Effect") +
+  theme_bw() +
+  theme(legend.position = "none", panel.grid = element_blank(),
+        axis.text.x = element_blank())
+
+p_mse <- ggplot(plot_df, aes(gamma, MSE)) +
+  geom_line(color = "grey75") +
+  geom_point(aes(color = type), size = 2) +
+  scale_color_manual(values = cols) +
+  scale_y_continuous(expand = expansion(mult = c(0.08, 0.08))) +
+  labs(x = NULL, y = "MSE") +
+  theme_bw() +
+  theme(legend.position = "none", panel.grid = element_blank(),
+        axis.text.x = element_blank(),)
+
+p_nsel <- ggplot(plot_df, aes(gamma, n.sel)) +
+  geom_line(color = "grey75") +
+  geom_point(aes(color = type), size = 2) +
+  scale_color_manual(values = cols) +
+  scale_y_continuous(expand = expansion(mult = c(0.08, 0.08))) +
+  labs(x = expression(gamma), y = "# Selected ECs") +
+  theme_bw() +
+  theme(legend.position = "none", panel.grid = element_blank())
+
+plot_grid(
+  p_mse, p_rd, p_nsel, 
+  ncol = 1,
+  align = "v",
+  rel_heights = c(1, 3, 1.3)
+)
+```
+
+
+### Penalized Selective Borrowing
+
+```{r}
+# data input
+data_rct_psb <- SelectiveIntegrative::dataInput(
+  dat_rct,
+  y ~ treat * (sex + age + race + hist + tsize),
+  treat ~ 1
+)
+
+data_ec_psb <- SelectiveIntegrative::dataInput(
+  dat_ec,
+  y ~ treat * (sex + age + race + hist + tsize),
+  treat ~ 1
+)
+
+# run PSB
+set.seed(1234)
+result_psb <- srEC(
+  data.rct = data_rct_psb,
+  data.ec = data_ec_psb,
+  method = "glm",
+  rct.trControl = caret::trainControl(method = "cv", number = 10L),
+  ec.trControl = caret::trainControl(method = "cv", number = 10L)
+)
+
+# summarize result
+n_ec_total <- nrow(dat_ec)
+n_ec_selected <- length(result_psb$subset.idx)
+result_psb_summary <- tibble(
+  method = c(
+    "NB-AIPW",
+    "FB-ACW",
+    "PSB-ACW"
+  ),
+  tau.hat = c(
+    result_psb$aipw$tau.hat,
+    result_psb$acw$tau.hat,
+    result_psb$acw.lasso$tau.hat
+  ),
+  sd.hat = c(
+    result_psb$aipw$sd.hat,
+    result_psb$acw$sd.hat,
+    result_psb$acw.lasso$sd.hat
+  ),
+  ci.lower = tau.hat - qnorm(0.975) * sd.hat,
+  ci.upper = tau.hat + qnorm(0.975) * sd.hat,
+  p.value = 2 * pnorm(-abs(tau.hat / sd.hat)),
+  n.borrow = c(
+    0,
+    n_ec_total,
+    n_ec_selected
+  )
+)
+
+result_psb_summary
+```
+
+
+
+## 4 Fisher Randomization Test
+
+```{r}
+tic()
+result_nb_frt <- ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "NbCovAdj",
+  n.fisher = 1000L,
+  n.cores = 10
+)
+toc()
+
+tic()
+result_fb_frt <- ec_borrow(
+  data.rct = dat_obj[[1L]], data.ec = dat_obj[[2L]],
+  outcome.type = "bin",
+  method = "AIPW",
+  n.fisher = 1000L,
+  n.cores = 10
+)
+toc()
+
+tic()
+result_csb_frt <- ec_borrow(
+    dat_obj[[1L]], dat_obj[[2L]],
+    outcome.type = "bin", method = "CfAIPW",
+    gamma.select = gamma_hat,
+    seed = 1234,
+    cf.regressor = Regressor("NN", list(k = 1)),
+    cf.control = list(score = "NN", label.conditional = TRUE),
+    n.fisher = 1000L,
+    n.cores = 10
+  )
+toc()
+
+# Risk Difference (RD), i.e., Average Treatment Effect (ATE)
+result_rd_frt <- bind_rows(
+  print(result_nb_frt),
+  print(result_fb_frt),
+  print(result_csb_frt)
+) %>% 
+  filter(tau == "RD") %>% 
+  select(-tau) %>% 
+  mutate(method = c("NB-AIPW", "FB-AIPW", "CSB-AIPW"), .before = everything())
+
+result_rd_frt
+```
+
+
+## Appendix: Environment Setup
+
+
+```{r}
+xfun::session_info()
+# RStudio version
+if (requireNamespace("rstudioapi", quietly = TRUE)) {
+  rstudioapi::versionInfo()$version
+}
+
+# CPU cores
+parallel::detectCores()
+```
+
+
